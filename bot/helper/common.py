@@ -364,6 +364,9 @@ class TaskConfig:
         self.is_alldebrid = False
         self._alldebrid_magnet_id = 0
         self.equal_splits = False
+        self.buzzheavier = False
+        self.zip_images = False
+        self.merge_videos = False
         self.transmission_mode = "bot"
         self.extract = False
         self.compress = False
@@ -453,7 +456,15 @@ class TaskConfig:
 
         self.mode = (in_mode, out_mode)
 
+    @staticmethod
+    def _normalize_mt_prefix(val):
+        if isinstance(val, str) and val.startswith("mt:"):
+            rest = val[3:]
+            return f"mrcc:{rest}" if ":" in rest else f"mtp:{rest}"
+        return val
+
     def get_token_path(self, dest):
+        dest = self._normalize_mt_prefix(dest)
         if dest.startswith("mtp:"):
             return f"tokens/{self.user_id}.pickle"
         elif dest.startswith("sa:") or (
@@ -464,6 +475,7 @@ class TaskConfig:
             return "token.pickle"
 
     def get_config_path(self, dest):
+        dest = self._normalize_mt_prefix(dest)
         return (
             f"rclone/{self.user_id}.conf" if dest.startswith("mrcc:") else "rclone.conf"
         )
@@ -731,7 +743,7 @@ class TaskConfig:
             try:
                 from .ext_utils.db_handler import _part, database
                 if database.db is not None:
-                    row = await database.db.users[_part()].find_one({"_id": target_uid})
+                    row = await database.db.users[_part()].find_one({"_id": {"$in": [target_uid, str(target_uid)]}})
                     if isinstance(row, dict):
                         row.pop("_id", None)
                         ud = row
@@ -739,6 +751,7 @@ class TaskConfig:
             except Exception as db_err:
                 LOGGER.debug("DB user_data lookup failed for %s: %s", target_uid, db_err)
 
+        self._operator_id = self.message.from_user.id if getattr(self.message, 'from_user', None) else self.user_id
         self._assigned_by_id = True
         self.user_id = target_uid
         self.user_dict = ud if isinstance(ud, dict) else {}
@@ -752,6 +765,12 @@ class TaskConfig:
         return True
 
     async def before_start(self):
+        if isinstance(self.link, str) and self.link.startswith("mt:"):
+            self.link = self._normalize_mt_prefix(self.link)
+        if isinstance(self.up_dest, str) and self.up_dest.startswith("mt:"):
+            self.up_dest = self._normalize_mt_prefix(self.up_dest)
+        if self.buzzheavier and not self.up_dest:
+            self.up_dest = "buzzheavier"
         raw_swap = (
             self.name_swap
             or self.user_dict.get("NAME_SWAP")
@@ -981,6 +1000,16 @@ class TaskConfig:
                 ):
                     self.up_dest = "mega:"
 
+                _uphoster_names = {
+                    "uphoster", "ddl", "gofile", "gf", "buzzheavier", "bh",
+                    "pixeldrain", "pd", "devuploads", "vikingfile", "gdflix",
+                    "hubcloud", "filepress", "lulustream", "streamtape",
+                    "filemoon", "uploadhub", "filestreams", "terabox", "tbx",
+                }
+                if self.up_dest and not self.is_uphoster:
+                    parts_up = [x.strip().lower() for x in str(self.up_dest).split(",") if x.strip()]
+                    if parts_up and all(x in _uphoster_names for x in parts_up):
+                        self.is_uphoster = True
                 if self.is_uphoster and not self.up_dest:
                     uphoster_service = self.user_dict.get("UPHOSTER_SERVICE", "gofile")
                     services = uphoster_service.split(",")
@@ -2348,6 +2377,38 @@ class TaskConfig:
 
         return dl_path
 
+    async def proceed_zip_images(self, dl_path, gid):
+        if not dl_path or not await aiopath.exists(dl_path) or await aiopath.isfile(dl_path):
+            return dl_path
+        image_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".avif", ".heic", ".heif"}
+        img_files = []
+        for dirpath, _, files in await sync_to_async(walk, dl_path, topdown=False):
+            for file_ in files:
+                if ospath.splitext(file_)[1].lower() in image_exts:
+                    img_files.append(ospath.join(dirpath, file_))
+        if not img_files:
+            return dl_path
+        out_zip = ospath.join(dl_path, "Images.zip")
+        if await aiopath.exists(out_zip):
+            out_zip = ospath.join(dl_path, f"Images_{gid[:6]}.zip")
+        import zipfile
+        def _pack_images(files_list, dst_zip, base_dir):
+            with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+                for fp in sorted(files_list):
+                    zf.write(fp, arcname=ospath.relpath(fp, base_dir))
+        try:
+            await sync_to_async(_pack_images, img_files, out_zip, dl_path)
+            if await aiopath.exists(out_zip) and await get_path_size(out_zip) > 0:
+                for fp in img_files:
+                    try:
+                        await remove(fp)
+                    except Exception:
+                        pass
+                LOGGER.info(f"Packed {len(img_files)} images into {out_zip}")
+        except Exception as e:
+            LOGGER.error(f"proceed_zip_images failed: {e}")
+        return dl_path
+
     async def proceed_compress(self, dl_path, gid):
         pswd = self.compress if isinstance(self.compress, str) else ""
         self.is_file = await aiopath.isfile(dl_path)
@@ -2524,6 +2585,106 @@ class TaskConfig:
         if self.is_file:
             self.is_file = False
             return ospath.dirname(dl_path)
+        return dl_path
+
+    async def proceed_merge_videos(self, dl_path, gid, custom_name=""):
+        if not dl_path or not await aiopath.exists(dl_path):
+            return dl_path
+        work_dir = ospath.dirname(dl_path) if self.is_file else dl_path
+        all_files = []
+        if self.is_file:
+            all_files.append(dl_path)
+        if await aiopath.isdir(work_dir):
+            for dirpath, _, files in await sync_to_async(walk, work_dir, topdown=False):
+                for file_ in files:
+                    fp = ospath.join(dirpath, file_)
+                    if fp not in all_files:
+                        all_files.append(fp)
+
+        video_exts = (".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v", ".ts", ".3gp")
+        v_files = []
+        for fp in all_files:
+            if ospath.splitext(fp)[1].lower() in video_exts or (await get_document_type(fp))[0]:
+                v_files.append(fp)
+
+        def _nat_key(text):
+            return [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+
+        v_files.sort(key=lambda x: _nat_key(ospath.basename(x)))
+        if len(v_files) < 2:
+            LOGGER.info("Merge videos (-mv) skipped: found %d video(s), need >= 2.", len(v_files))
+            return dl_path
+
+        out_base = custom_name or self.name or ospath.basename(v_files[0])
+        out_base = ospath.splitext(out_base)[0] if ospath.splitext(out_base)[1].lower() in video_exts else out_base
+        if not out_base:
+            out_base = "Merged_Video"
+        out_filename = f"{out_base}.mkv"
+        output_file = ospath.join(work_dir, out_filename)
+        if output_file in v_files:
+            out_filename = f"{out_base}_merged.mkv"
+            output_file = ospath.join(work_dir, out_filename)
+
+        self.name = out_filename
+        ffmpeg = FFMpeg(self)
+        async with task_dict_lock:
+            task_dict[self.mid] = FFmpegStatus(self, ffmpeg, gid, "Merge")
+
+        LOGGER.info("Merging %d videos (-mv) into %s via FFmpeg concat", len(v_files), output_file)
+        self.progress = True
+        res = await ffmpeg.merge_tracks(v_files, [], [], output_file, gid)
+        if (not res or not await aiopath.exists(output_file)) and not self.is_cancelled:
+            # Fallback: normalize & concat mixed-codec/resolution videos via filter_complex
+            LOGGER.info("Fast stream-copy concat failed for -mv; retrying with FFmpeg re-encode concat.")
+            from asyncio import create_subprocess_exec as _cse
+            from asyncio.subprocess import PIPE as _PIPE
+            from .ext_utils.media_utils import get_media_info as _gmi
+            from ..core.config_manager import BinConfig as _BC
+            try:
+                first_streams = await ffmpeg.get_streams(v_files[0])
+                v0 = next((s for s in (first_streams or []) if s.get("codec_type") == "video"), {})
+                w = int(v0.get("width") or 1280)
+                h = int(v0.get("height") or 720)
+                w = w if w % 2 == 0 else w + 1
+                h = h if h % 2 == 0 else h + 1
+                has_all_audio = True
+                for vf in v_files:
+                    sts = await ffmpeg.get_streams(vf)
+                    if not any(s.get("codec_type") == "audio" for s in (sts or [])):
+                        has_all_audio = False
+                        break
+                fc_parts = []
+                concat_in = []
+                rcmd = [_BC.FFMPEG_NAME, "-hide_banner", "-loglevel", "error", "-y"]
+                for idx_v, vf in enumerate(v_files):
+                    rcmd.extend(["-i", vf])
+                    fc_parts.append(f"[{idx_v}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{idx_v}]")
+                    concat_in.append(f"[v{idx_v}]")
+                    if has_all_audio:
+                        fc_parts.append(f"[{idx_v}:a:0]aresample=48000,aformat=channel_layouts=stereo[a{idx_v}]")
+                        concat_in.append(f"[a{idx_v}]")
+                n_v = len(v_files)
+                if has_all_audio:
+                    fc = ";".join(fc_parts) + f";{''.join(concat_in)}concat=n={n_v}:v=1:a=1[outv][outa]"
+                    rcmd.extend(["-filter_complex", fc, "-map", "[outv]", "-map", "[outa]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "192k", output_file])
+                else:
+                    fc = ";".join(fc_parts) + f";{''.join(concat_in)}concat=n={n_v}:v=1:a=0[outv]"
+                    rcmd.extend(["-filter_complex", fc, "-map", "[outv]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", output_file])
+                self.subproc = await _cse(*rcmd, stdout=_PIPE, stderr=_PIPE)
+                _, _err = await self.subproc.communicate()
+                if self.subproc.returncode == 0 and await aiopath.exists(output_file):
+                    res = output_file
+            except Exception as mv_err:
+                LOGGER.error("Re-encode concat fallback for -mv failed: %s", mv_err)
+        if res and await aiopath.exists(output_file) and await get_path_size(output_file) > 0:
+            save_files = self.user_dict.get("SAVE_FILES", False) or getattr(Config, "SAVE_FILES", False)
+            if not save_files:
+                for vf in v_files:
+                    if vf != output_file:
+                        with suppress(Exception):
+                            await remove(vf)
+            self.is_file = True
+            return output_file
         return dl_path
 
     async def proceed_merge(self, dl_path, gid, custom_name=""):

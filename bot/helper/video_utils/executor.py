@@ -183,7 +183,7 @@ class VidEcxecutor(FFProgress):
     @staticmethod
     def _build_status_label(mode, data=None):
         data = data or {}
-        label = VID_MODE.get(mode, str(mode or 'Video Tool').replace('_', ' ').title())
+        label = VID_MODE.get(mode, str(mode or 'LMB').replace('_', ' ').title())
         if mode == 'vid_vid':
             merge_mode = str(data.get('merge_mode', 'normal')).strip().lower()
             return f"Video + Video ({'Advanced' if merge_mode == 'advanced' else 'Normal'})"
@@ -358,13 +358,13 @@ class VidEcxecutor(FFProgress):
         """Rename the selected output without invoking the conversion fallback."""
         requested = ospath.basename((self.name or '').strip())
         if not requested or requested in ('.', '..'):
-            LOGGER.warning('Video Tools rename skipped: empty or invalid name')
+            LOGGER.warning('LMBs rename skipped: empty or invalid name')
             return self._up_path
         target_path = self.path
         if self._is_dir:
             target_path = await self._get_video()
             if not target_path:
-                LOGGER.warning('Video Tools rename skipped: no video file found')
+                LOGGER.warning('LMBs rename skipped: no video file found')
                 return self._up_path
         base_dir, old_name = ospath.split(target_path)
         old_ext = ospath.splitext(old_name)[1]
@@ -384,7 +384,7 @@ class VidEcxecutor(FFProgress):
         try:
             await sync_to_async(os_replace, target_path, new_path)
         except Exception:
-            LOGGER.error('Video Tools rename failed', exc_info=True)
+            LOGGER.error('LMBs rename failed', exc_info=True)
             return self._up_path
         if self._is_dir:
             return self._up_path
@@ -2397,7 +2397,7 @@ class VidEcxecutor(FFProgress):
         merge_mode = (self.data or {}).get('merge_mode', 'normal')
         if merge_mode == 'advanced':
             # Reuse the bot's existing -ht Advanced Merge Planner instead of
-            # maintaining a second planner implementation in Video Tools.
+            # maintaining a second planner implementation in LMBs.
             if not await aiopath.isdir(self.path):
                 LOGGER.warning('Advanced Video + Video merge expects an extracted folder: %s', self.path)
                 return self._up_path
@@ -2618,13 +2618,13 @@ class VidEcxecutor(FFProgress):
             for file in natsorted(files):
                 file = ospath.join(dirpath, file)
                 is_video, is_sub = (await
-                                    get_document_type(file))[0], file.endswith(
-                                        ('.ass', '.srt', '.vtt'))
+                                    get_document_type(file))[0], file.lower().endswith(
+                                        ('.ass', '.srt', '.vtt', '.sub'))
                 if is_video:
                     if main_video:
                         continue
                     main_video = file
-                if is_sub:
+                elif is_sub:
                     self.size += await get_path_size(file)
                     subtitle_files.append(file)
 
@@ -2639,9 +2639,13 @@ class VidEcxecutor(FFProgress):
                                           get_path_size(main_video))
             self.size += size
             cmd = [FFMPEG_NAME, '-hide_banner', '-ignore_unknown', '-y']
+            output_name = self.name or ospath.basename(main_video)
+            out_ext = ospath.splitext(output_name)[1].lower()
+            if not out_ext or out_ext not in {'.mkv', '.mp4', '.webm', '.mov'}:
+                output_name = f"{ospath.splitext(output_name)[0] or output_name}.mkv"
             # Keep the original media filename while writing into VT_Output;
             # never read and overwrite the same source file.
-            self.outfile, status = ospath.join(base_dir, self.name), 'direct'
+            self.outfile, status = ospath.join(base_dir, output_name), 'direct'
             if kwargs.get('hardsub'):
                 self.path, status = self._files[0], 'prog'
                 cmd.extend(('-i', self.path, '-vf'))
@@ -2680,7 +2684,8 @@ class VidEcxecutor(FFProgress):
                     ('-map', '0:v:0?', '-map', '0:a:?', '-map', '0:s:?'))
                 for j in range(1, (len(self._files))):
                     cmd.extend(('-map', f'{j}:s'))
-                cmd.extend(('-c:v', 'copy', '-c:a', 'copy', '-c:s', 'srt',
+                sub_codec = 'mov_text' if ospath.splitext(self.outfile)[1].lower() in {'.mp4', '.m4v', '.mov'} else 'copy'
+                cmd.extend(('-c:v', 'copy', '-c:a', 'copy', '-c:s', sub_codec,
                             self.outfile))
             await self._run_cmd(cmd, status)
             if self.is_cancel:

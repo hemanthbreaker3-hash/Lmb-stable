@@ -541,7 +541,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             for k, v in Config.get_all().items()
             if not k.startswith("DISABLE_") and k not in LIMIT_VARS
         }
-        all_keys = list(conf_dict.keys())
+        all_keys = sorted(conf_dict.keys())
         for k in all_keys[start : 10 + start]:
             buttons.data_button(k, f"botset editvar {k}")
         buttons.data_button("Back", "botset back")
@@ -1490,6 +1490,9 @@ async def edit_bot_settings(client, query):
         key = data[2] if len(data) == 3 else None
         if key is None:
             globals()["start"] = 0
+        if key in ("PREMIUM_EMOJI_PACK", "PREMIUM_EMOJIS", "USE_PREMIUM_EMOJIS"):
+            from ..helper.telegram_helper.emoji_utils import sync_bot_premium_emojis
+            await sync_bot_premium_emojis(TgClient.bot)
         await update_buttons(message, key)
     elif data[1] == "syncjd":
         if not Config.JD_EMAIL or not Config.JD_PASS:
